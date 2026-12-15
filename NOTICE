@@ -1,0 +1,12 @@
+清屿 (Clear Isle) · 2026
+An independent macOS client, distributed under the GNU General Public License v3.
+See LICENSE for the full license. No affiliation with or endorsement by Mole.
+
+Mole CLI (macOS) · Copyright tw93 and Mole contributors · GPL-3.0
+https://github.com/tw93/Mole/tree/7c5196910079e0f6e49da1c84fcd8af2cd96d413
+Sources/IsleCore/MoleProtection.swift adapts the system, vendor uninstaller and
+data protection tables from lib/core/app_protection_data.sh into Swift arrays.
+The scanner adapts selected cache, installer and build artifact rules from
+lib/clean and bin/installer.sh. The Swift UI, filesystem traversal, validation,
+Trash workflow, history and visualization are independent implementations.
+The Mole name and logo belong to their respective owners.
