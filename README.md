@@ -2,13 +2,13 @@
 
 清屿是一款中文 macOS 清理工具，提供智能清理、空间分析、应用卸载、安装包清理、开发清理和运行状态。扫描、复查和清理均在本机完成。
 
-**[下载清屿 1.3.0（Apple 芯片）](https://github.com/lh-codingdog/clear-isle/releases/download/v1.3.0/ClearIsle-1.3.0-arm64.zip)** · [版本说明](https://github.com/lh-codingdog/clear-isle/releases/tag/v1.3.0)
+**[下载 DMG（Apple 芯片）](https://github.com/lh-codingdog/clear-isle/releases/download/v1.3.0/ClearIsle-1.3.0-arm64.dmg)** · [下载 ZIP（含完整源码）](https://github.com/lh-codingdog/clear-isle/releases/download/v1.3.0/ClearIsle-1.3.0-arm64.zip) · [版本说明](https://github.com/lh-codingdog/clear-isle/releases/tag/v1.3.0)
 
 ![清屿 1.3.0 的清理页。左侧显示磁盘可用容量与智能扫描按钮，底部是六个工具入口，右上角是场景控制、设置和清理记录。](Assets/Screenshots/lighthouse-day.jpg)
 
 ## 安装和使用
 
-下载版适用于运行 macOS 14 或更新版本的 Apple 芯片 Mac。解压后打开「清屿.app」。压缩包同时包含完整源码。应用采用临时签名（ad hoc），未经过 Apple 公证。也可按下方步骤在本机构建。
+下载版适用于运行 macOS 14 或更新版本的 Apple 芯片 Mac。打开 DMG，将「清屿.app」拖入「应用程序」；也可以解压 ZIP 打开应用，ZIP 内含完整源码。应用采用临时签名（ad hoc），未经过 Apple 公证。也可按下方步骤在本机构建。
 
 1. 打开清屿后会进入灯塔旁的「清理」页。点「智能扫描」查看可清理的项目。
 2. 勾选项目，点「检查清理项」核对完整路径和大小，再点「移入废纸篓」。列表中的放大镜可在访达中定位文件，「…」菜单可忽略指定路径。
