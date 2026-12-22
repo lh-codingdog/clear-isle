@@ -22,7 +22,8 @@ extension Scanner {
     ) async -> Receipt {
         let tree = FileTree(meter: ScanMeter { _ in })
         var outcomes: [Outcome] = []
-        var seen = Set<String>()
+        outcomes.reserveCapacity(entries.count)
+        var seen = Set<String>(minimumCapacity: entries.count)
         var movedApps = Set<String>()
         let batch = entries.filter { $0.category != .related } + entries.filter { $0.category == .related }
         for item in batch where seen.insert(item.id).inserted {
@@ -55,12 +56,23 @@ extension Scanner {
                         }
                     }
                 }
-                guard try tree.measure(item.url) == item.snapshot else { throw ScanError.changed }
+                // For individual logs and installers the final no-follow stat is
+                // already the entire snapshot. Always re-walk directory targets.
+                let singleFile = item.category == .installer || item.category == .logs
+                if !singleFile {
+                    guard try tree.measure(item.url) == item.snapshot else { throw ScanError.changed }
+                }
                 if let owner = item.owner, await running().contains(owner.lowercased()) { throw ScanError.running }
                 if let root = item.lockRoot, Disk.busy(root) { throw ScanError.running }
                 guard let s = Disk.checked(item.url),
                     s.st_ino == item.snapshot.inode, s.st_dev == item.snapshot.device
                 else { throw ScanError.changed }
+                if singleFile {
+                    try Task.checkCancellation()
+                    guard s.regular, s.st_nlink == 1, s.leaf(item.url.lastPathComponent) == item.snapshot else {
+                        throw ScanError.changed
+                    }
+                }
                 guard let parent = Disk.info(item.url.deletingLastPathComponent().path) else {
                     throw ScanError.changed
                 }

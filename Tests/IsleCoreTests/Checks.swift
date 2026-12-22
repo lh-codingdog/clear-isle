@@ -181,6 +181,27 @@ enum Checks {
         let hidden = try await scanner.scan(
             ScanRequest(.analysis, root: spaceRoot, excluded: [media.deletingLastPathComponent().path]))
         try check(hidden.entries.isEmpty && hidden.large.isEmpty, "Ignored directories absent from analysis")
+        let peer = spaceRoot.appending(path: "another")
+        try fm.createDirectory(at: peer, withIntermediateDirectories: true)
+        try fm.linkItem(at: media, to: peer.appending(path: "other.mov"))
+        let cross = try await scanner.scan(ScanRequest(.analysis, root: spaceRoot))
+        try check(
+            cross.large.count == 1 && cross.entries.count == 2
+                && cross.entries.reduce(Int64(0)) { $0 + $1.bytes } == breakdown.entries[0].bytes
+                && cross.entries.first?.name == "another",
+            "Shared blocks across parallel directories are attributed once in path order")
+        try fm.linkItem(at: media, to: spaceRoot.appending(path: "direct.mov"))
+        let top = try await scanner.scan(ScanRequest(.analysis, root: spaceRoot))
+        try check(
+            top.large.count == 1 && top.large.first?.name == "direct.mov"
+                && top.entries.reduce(Int64(0)) { $0 + $1.bytes } == breakdown.entries[0].bytes,
+            "Top-level hard link takes precedence over child directories")
+        let oldCopy = fixture.appending(path: "old-copy.log")
+        try fm.linkItem(at: old, to: oldCopy)
+        let changedLog = await scanner.execute(
+            smart.entries.filter { $0.id == old.path }, request: req, running: { [] }, trash: { _ in nil })
+        try check(changedLog.moved == 0 && changedLog.outcomes.count == 1, "Log linked after preview stays in place")
+        try fm.removeItem(at: oldCopy)
         try put("Library/Caches/Homebrew/downloads/package")
         let toolReport = try await scanner.scan(ScanRequest(.smart))
         try check(

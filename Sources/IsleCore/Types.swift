@@ -48,7 +48,7 @@ struct Snapshot: Equatable, Sendable {
     let device: dev_t
     let inode: ino_t
     let digest: Int
-    let bytes: Int64
+    var bytes: Int64
     let newest: Int
     let complete: Bool
     let hasRepository: Bool
@@ -64,7 +64,7 @@ public struct Entry: Identifiable, Sendable {
     public var complete: Bool { snapshot.complete }
     public let blocked: String?
     public let related: [Entry]
-    let snapshot: Snapshot
+    var snapshot: Snapshot
     let owner: String?
     let parentApp: String?
     let lockRoot: URL?
@@ -119,6 +119,7 @@ public struct Report: Sendable {
 
     mutating func merge(_ output: Report) {
         entries.append(contentsOf: output.entries)
+        large.append(contentsOf: output.large)
         skipped += output.skipped
         notes.append(contentsOf: output.notes.prefix(24 - notes.count))
     }

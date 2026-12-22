@@ -155,7 +155,7 @@ struct HistoryView: View {
                     }
                 }
             }
-        }.padding(34)
+        }.padding(21)
             .alert("清空所有清理记录？", isPresented: $clearing) {
                 Button("取消", role: .cancel) {}
                 Button("清空记录", role: .destructive) {
@@ -233,6 +233,6 @@ struct Preferences: View {
                     }.padding(15).surface()
                 }.padding(2)
             }
-        }.padding(34)
+        }.padding(21)
     }
 }

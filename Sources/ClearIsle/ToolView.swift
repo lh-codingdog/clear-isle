@@ -7,11 +7,15 @@ struct ToolView: View {
     var folderTool: Bool { [.analysis, .installers, .developer].contains(job.tool) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
                 Heading(title: job.tool.rawValue)
                 Spacer()
-                if let report = job.report, job.tool == .smart {
+                if let delta = job.changeTotal {
+                    Text("较上次 " + (delta == 0 ? "无变化" : (delta > 0 ? "+" : "−") + abs(delta).sizeText))
+                        .lineLimit(1).font(.callout).foregroundStyle(Color.sub)
+                        .help("同一范围两次完整扫描的总占用之差，包含新增和移除的项目")
+                } else if let report = job.report, job.tool == .smart {
                     Text("已检查 \(report.inspected.formatted()) 项  ·  " + String(format: "%.2f 秒", job.duration))
                         .font(.system(size: 12)).foregroundStyle(Color.sub).monospacedDigit()
                 }
@@ -61,7 +65,7 @@ struct ToolView: View {
             } else {
                 landing
             }
-        }.padding(.horizontal, 30).padding(.top, 34).padding(.bottom, 25)
+        }.padding(.horizontal, 20).padding(.vertical, 16)
     }
 
     func reload() { model.scan(job, root: job.root, keepTrail: true) }
@@ -78,28 +82,10 @@ struct ToolView: View {
     }
 
     private var landing: some View {
-        let custom = folderTool && job.root == nil && job.tool != .developer
-        return VStack(spacing: 18) {
-            ToolArt(tool: job.tool).scaleEffect(1.32).padding(16)
-            Text(custom ? "选择要扫描的文件夹" : "扫描已停止").font(.system(size: 20, weight: .semibold))
-            Text(
-                custom
-                    ? (job.tool == .analysis
-                        ? "按占用空间浏览子文件夹，或筛选 50 MB 以上的大文件。\n空间分析只读取文件信息。"
-                        : "查找 DMG、PKG、MPKG、XIP 和只含安装内容的 ZIP。\n扫描后可逐项确认要移入废纸篓的安装包。") : job.tool.subtitle
-            )
-            .multilineTextAlignment(.center).lineSpacing(5).foregroundStyle(Color.sub)
-            HStack(spacing: 12) {
-                if custom {
-                    Button("选择文件夹…") { model.choose(job) }.buttonStyle(ActionStyle(large: true))
-                    Button("扫描下载文件夹") {
-                        model.scan(
-                            job, root: FileManager.default.homeDirectoryForCurrentUser.appending(path: "Downloads"))
-                    }.buttonStyle(ActionStyle(primary: true, large: true))
-                } else {
-                    Button("重新扫描") { reload() }.buttonStyle(ActionStyle(primary: true, large: true))
-                }
-            }.padding(.top, 7)
+        VStack(spacing: 16) {
+            ToolArt(tool: job.tool)
+            Text("扫描已停止").font(.title2.bold())
+            Button("重新扫描") { reload() }.buttonStyle(ActionStyle(primary: true, large: true))
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
@@ -134,7 +120,7 @@ struct Results: View {
         let chosen = job.chosen
         let relevant = report.entries.filter { analysis || $0.canSelect }
         let bytes = relevant.reduce(Int64(0)) { $0 + $1.bytes }
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 9) {
             if job.tool == .smart {
                 SmartSummary(job: job, report: report)
                 HStack(spacing: 6) {
@@ -162,7 +148,7 @@ struct Results: View {
                     if report.skipped > 0 {
                         ScanNotes(report: report)
                     }
-                }.padding(16).surface()
+                }.padding(10).surface()
             }
             if report.entries.isEmpty {
                 Blank(
@@ -178,6 +164,8 @@ struct Results: View {
                     if rows.isEmpty {
                         Blank(symbol: "magnifyingglass", title: "没有匹配的项目", detail: "试试其他关键词或筛选条件。")
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else if analysis && job.analysisView == .map {
+                        SpaceMap(model: model, job: job, rows: rows)
                     } else {
                         ScrollView {
                             LazyVStack(spacing: 0) {
@@ -221,10 +209,11 @@ struct Results: View {
     private var bar: some View {
         HStack(spacing: 10) {
             if analysis {
-                Picker("查看", selection: $job.largeFiles) {
-                    Text("目录占用").tag(false)
-                    Text("大文件").tag(true)
-                }.pickerStyle(.segmented).labelsHidden().frame(width: 168)
+                Picker("查看", selection: $job.analysisView) {
+                    Text("空间地图").tag(Job.AnalysisView.map)
+                    Text("列表").tag(Job.AnalysisView.list)
+                    Text("大文件").tag(Job.AnalysisView.large)
+                }.pickerStyle(.segmented).labelsHidden().frame(width: 215)
                 if job.largeFiles {
                     Picker("最小占用", selection: $job.minMB) {
                         ForEach([50, 100, 500, 1000], id: \.self) { mb in Text("≥ \(mb) MB").tag(mb) }
@@ -246,7 +235,20 @@ struct Results: View {
                     Text(job.tool == .apps ? "已安装应用" : "扫描结果").font(.headline)
                 }
             }
-            if !analysis && (job.scope != .all || job.filter != nil || !job.query.isEmpty) {
+            if job.changeTotal != nil && !job.largeFiles && job.scope != .selected {
+                Button {
+                    job.growthOnly.toggle()
+                } label: {
+                    Image(
+                        systemName: job.growthOnly
+                            ? "chart.line.uptrend.xyaxis.circle.fill" : "chart.line.uptrend.xyaxis.circle"
+                    )
+                    .font(.system(size: 19)).foregroundStyle(job.growthOnly ? Color.sea : Color.sub)
+                }.buttonStyle(.plain).help(job.growthOnly ? "显示全部变化" : "只看新增或占用增长的项目")
+                    .accessibilityLabel(job.growthOnly ? "显示全部变化" : "只看新增或增长")
+                    .accessibilityAddTraits(job.growthOnly ? .isSelected : [])
+            }
+            if !analysis && (job.scope != .all || job.growthOnly || job.filter != nil || !job.query.isEmpty) {
                 Button("重置筛选") { job.show(.all) }.buttonStyle(.plain).foregroundStyle(Color.sea)
             }
             Spacer()
@@ -261,15 +263,17 @@ struct Results: View {
                     }.buttonStyle(.plain).accessibilityLabel("清空搜索")
                 }
             }.padding(.horizontal, 10).frame(width: 185, height: 31).surface(9)
-            Menu {
-                Picker("排序方式", selection: $job.alphabetical) {
-                    Text("按占用从大到小").tag(false)
-                    Text("按名称排序").tag(true)
+            if !analysis || job.analysisView != .map {
+                Menu {
+                    Picker("排序方式", selection: $job.alphabetical) {
+                        Text("按占用从大到小").tag(false)
+                        Text("按名称排序").tag(true)
+                    }
+                } label: {
+                    Image(systemName: "arrow.up.arrow.down")
                 }
-            } label: {
-                Image(systemName: "arrow.up.arrow.down")
+                .menuStyle(.borderlessButton).fixedSize().help("排序方式")
             }
-            .menuStyle(.borderlessButton).fixedSize().help("排序方式")
         }
     }
 
@@ -388,7 +392,11 @@ struct EntryRow: View {
                 VStack(alignment: .trailing, spacing: 4) {
                     Text((item.complete ? "" : "≥ ") + item.bytes.sizeText)
                         .font(.system(size: 13, weight: .medium)).monospacedDigit()
-                    if !analysis && job.tool != .apps {
+                    if let delta = job.changes[item.id], !job.largeFiles {
+                        Text((delta > 0 ? "+" : "−") + abs(delta).sizeText)
+                            .font(.caption).foregroundStyle(delta > 0 ? Color.orange : Color.sea)
+                            .help("相对上次扫描的占用变化")
+                    } else if !analysis && job.tool != .apps {
                         Text(item.modified, format: .dateTime.year().month(.twoDigits).day(.twoDigits))
                             .font(.system(size: 11)).foregroundStyle(Color.faint)
                             .help("最近更新 " + item.modified.formatted())
@@ -440,7 +448,6 @@ struct EntryRow: View {
     }
 
     func drill() {
-        if let root = job.root { job.trail.append(root) }
-        model.scan(job, root: item.url, keepTrail: true)
+        model.explore(item, in: job)
     }
 }

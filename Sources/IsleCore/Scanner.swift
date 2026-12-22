@@ -27,6 +27,18 @@ private enum Work: Sendable {
     case target(URL, Category, label: String?, owner: String?, lockRoot: URL?)
     case app(URL, String, unique: Bool)
     case logs(URL)
+    case installers(URL, stat)
+    case directory(URL, Category)
+
+    var path: String {
+        if case .directory(let url, _) = self { return url.path }
+        return ""
+    }
+}
+
+private struct Portion: Sendable {
+    let report: Report
+    let links: [ino_t: Int64]
 }
 
 private final class Worker {
@@ -43,11 +55,12 @@ private final class Worker {
         self.scanner = scanner
         self.request = request
         self.tree = FileTree(
-            excluded: request.excluded.union([
-                scanner.home.appending(path: ".Trash").path,
-                scanner.home.appending(path: "Library/CloudStorage").path,
-                scanner.home.appending(path: "Library/Mobile Documents").path,
-            ]), meter: meter)
+            excluded: request.tool == .analysis
+                ? request.excluded.union([
+                    scanner.home.appending(path: ".Trash").path,
+                    scanner.home.appending(path: "Library/CloudStorage").path,
+                    scanner.home.appending(path: "Library/Mobile Documents").path,
+                ]) : [], meter: meter)
     }
 
     func run() async throws -> Report {
@@ -76,9 +89,14 @@ private final class Worker {
                         s.folder || s.regular, s.st_dev == info.st_dev
                     else { continue }
                     let ordinary = s.folder && !Protection.packages.contains(url.pathExtension.lowercased())
-                    if let entry = try make(url, ordinary ? .folder : .file) { report.entries.append(entry) }
+                    if s.folder {
+                        work.append(.directory(url, ordinary ? .folder : .file))
+                    } else if let entry = try make(url, .file) {
+                        report.entries.append(entry)
+                    }
                 }
-                report.large = tree.large.sorted { $0.bytes > $1.bytes }
+                report.large = tree.large
+                work.sort { $0.path < $1.path }
             } else {
                 try discover(root, info: info)
             }
@@ -91,42 +109,76 @@ private final class Worker {
             if a.name != b.name { return a.name < b.name }
             return a.id < b.id
         }
+        report.large.sort { $0.bytes != $1.bytes ? $0.bytes > $1.bytes : $0.id < $1.id }
         report.inspected = tree.meter.total
         return report
     }
 
     // Four outstanding roots at most. Descendants run synchronously on their owner's
-    // stack. Analysis stays on one walker for cross-directory hard-link accounting.
+    // stack. Assign shared blocks in stable path order, independent of completion time.
     func measurePending() async throws {
         guard !work.isEmpty else { return }
         let scanner = self.scanner
         let request = self.request
         let meter = tree.meter
         let parallelism = min(4, max(1, ProcessInfo.processInfo.activeProcessorCount / 2))
-        try await withThrowingTaskGroup(of: Report.self) { group in
+        var linked: [(Int, Portion)] = []
+        try await withThrowingTaskGroup(of: (Int, Portion).self) { group in
             var next = 0
             var groupPending = 0
             while next < work.count || !group.isEmpty {
                 while next < work.count && groupPending < parallelism {
                     try Task.checkCancellation()
+                    let index = next
                     let job = work[next]
                     next += 1
                     groupPending += 1
                     group.addTask {
                         try Task.checkCancellation()
-                        return try Worker(scanner: scanner, request: request, meter: meter).process(job)
+                        return (index, try Worker(scanner: scanner, request: request, meter: meter).process(job))
                     }
                 }
-                if let output = try await group.next() {
+                if let (index, portion) = try await group.next() {
                     groupPending -= 1
-                    report.merge(output)
+                    if portion.links.isEmpty {
+                        report.merge(portion.report)
+                    } else {
+                        linked.append((index, portion))
+                    }
                 }
             }
         }
+        var seen = Set(tree.linkedBytes.keys)
+        for (_, portion) in linked.sorted(by: { $0.0 < $1.0 }) {
+            try Task.checkCancellation()
+            var output = portion.report
+            if !output.entries.isEmpty {
+                output.large.removeAll { seen.contains($0.snapshot.inode) }
+                for (inode, bytes) in portion.links where !seen.insert(inode).inserted {
+                    output.entries[0].snapshot.bytes -= bytes
+                }
+            }
+            report.merge(output)
+        }
     }
 
-    func process(_ job: Work) throws -> Report {
+    func process(_ job: Work) throws -> Portion {
         switch job {
+        case .directory(let url, let kind):
+            if let entry = try make(url, kind) {
+                report.entries.append(entry)
+                report.large = tree.large
+            }
+        case .installers(let url, let expected):
+            // The original parent descriptor is closed. Recheck ancestors and
+            // pin the same device and inode before entering the subdirectory.
+            if let current = Disk.checked(url), current.folder, current.st_ino == expected.st_ino,
+                current.st_dev == expected.st_dev
+            {
+                try discover(url, info: expected, depth: 1)
+            } else {
+                report.skip(url.path, "目录已更改或不可访问")
+            }
         case .target(let url, let kind, let label, let owner, let lockRoot):
             if let entry = try make(url, kind, label: label, owner: owner, lockRoot: lockRoot) {
                 report.entries.append(entry)
@@ -141,7 +193,7 @@ private final class Worker {
             }
         }
         tree.flush(request.tool.rawValue)
-        return report
+        return Portion(report: report, links: tree.linkedBytes)
     }
 
     func make(
@@ -259,7 +311,7 @@ extension Worker {
                 if errno == EACCES || errno == EPERM { report.skip(root.path, "无权检查浏览器配置目录") }
                 continue
             }
-            for dir in children where Rules.profile(dir.lastPathComponent) {
+            for dir in children where Rules.profile(dir.lastPathComponent) && Disk.checked(dir)?.folder == true {
                 let name = browser.0 + " · " + dir.lastPathComponent
                 renderer(dir, name: name, id: browser.1, kind: .browser, lockRoot: root)
             }
@@ -269,6 +321,14 @@ extension Worker {
         }
         try tools()
         if let children = Disk.children(caches) {
+            // Each child here is exactly one path component below Caches.
+            // Index the existing targets once, including nested tool caches.
+            let prefix = caches.path + "/"
+            let reserved = Set(
+                queued.compactMap { path -> String? in
+                    guard path.hasPrefix(prefix) else { return nil }
+                    return String(path.dropFirst(prefix.count).prefix { $0 != "/" })
+                })
             for dir in children {
                 try Task.checkCancellation()
                 let id = dir.lastPathComponent
@@ -281,11 +341,7 @@ extension Worker {
                     guard matches.count == 1, let (app, owner) = matches.first, owner == id else { continue }
                     let name = app.deletingPathExtension().lastPathComponent
                     guard !Protection.sensitiveData(name), !Protection.vendor(owner, name) else { continue }
-                    guard
-                        !queued.contains(where: {
-                            Protection.contains(dir.path, $0) || Protection.contains($0, dir.path)
-                        })
-                    else { continue }
+                    guard !reserved.contains(id), !queued.contains(dir.path) else { continue }
                     queue(dir, .cache, name, owner: id)
                 } else if id.split(separator: ".").count >= 3, !request.running.contains(key) {
                     // Unknown owners: never propose the entire directory. Only old,
@@ -316,7 +372,12 @@ extension Worker {
     }
 
     func renderer(_ dir: URL, name: String, id: String, kind: Category, lockRoot: URL) {
+        // Most candidate directories contain none of the known render caches.
+        // Test just the first component before walking every ancestor.
         for (path, label) in Rules.renderers {
+            guard let first = path.split(separator: "/").first,
+                Disk.info(dir.path + "/" + first)?.folder == true
+            else { continue }
             let location = dir.appending(path: path)
             if Disk.checked(location)?.folder == true {
                 queue(location, kind, name + " · " + label, owner: id, lockRoot: lockRoot)
@@ -333,7 +394,7 @@ extension Worker {
         }
         let root = dir.path
         if Protection.excluded(root, by: request.excluded, includingChildren: false) { return }
-        let source = depth == 0 ? root : dir.lastPathComponent
+        let source = parent == AT_FDCWD ? root : dir.lastPathComponent
         let read = try Disk.enumerate(source, expected: info, parent: parent) { fd, name, type in
             try tree.tick(name)
             if type != DT_UNKNOWN && type != DT_REG && type != DT_DIR { return }
@@ -401,7 +462,11 @@ extension Worker {
             {
                 return
             }
-            try discover(url, info: child, parent: fd, depth: depth + 1)
+            if depth == 0 && request.tool == .installers {
+                work.append(.installers(url, child))
+            } else {
+                try discover(url, info: child, parent: fd, depth: depth + 1)
+            }
         }
         if !read {
             if depth == 0 && request.tool != .smart { throw ScanError.unreadable }

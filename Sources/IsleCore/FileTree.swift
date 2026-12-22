@@ -87,7 +87,8 @@ enum Disk {
             guard let raw = readdir(dir) else { return complete && errno == 0 }
             let length = Int(raw.pointee.d_namlen)
             let part = withUnsafeBytes(of: &raw.pointee.d_name) {
-                String(bytes: $0.prefix(length), encoding: .utf8)
+                if #available(macOS 15, *) { return String(validating: $0.prefix(length), as: UTF8.self) }
+                return String(bytes: $0.prefix(length), encoding: .utf8)
             }
             guard let part else {
                 complete = false
@@ -125,8 +126,10 @@ final class ScanMeter: Sendable {
 final class FileTree {
     let meter: ScanMeter
     private var hardLinks = Set<ino_t>()
+    private(set) var linkedBytes: [ino_t: Int64] = [:]
     private var pending = 0
     private var started = false
+    private var trackingLinks = false
     private(set) var large: [Entry] = []
     private let excluded: Set<String>
 
@@ -156,6 +159,7 @@ final class FileTree {
     func measure(_ url: URL, analysis: Bool = false) throws -> Snapshot? {
         try Task.checkCancellation()
         guard let s = Disk.checked(url) else { return nil }
+        trackingLinks = analysis
         if !analysis { hardLinks.removeAll(keepingCapacity: true) }
         return try visit(
             url.path, name: url.lastPathComponent, s, parent: AT_FDCWD,
@@ -212,6 +216,9 @@ final class FileTree {
 
     private func leaf(_ s: stat, _ name: String, fullPath: @autoclosure () -> String, collect: Bool) -> Snapshot {
         let snap = s.leaf(name, counted: s.st_nlink == 1 || hardLinks.insert(s.st_ino).inserted)
+        if s.st_nlink > 1 && snap.bytes > 0 && trackingLinks {
+            linkedBytes[s.st_ino] = snap.bytes
+        }
         if collect && snap.bytes >= 50_000_000 {
             let url = URL(filePath: fullPath(), directoryHint: .notDirectory)
             large.append(

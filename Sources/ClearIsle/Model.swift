@@ -3,12 +3,15 @@ import IsleCore
 import SwiftUI
 
 enum Page: Hashable {
-    case overview
     case tool(Tool)
-    case history, settings
+    case history, settings, status
+    static let navigation: [Page] = [
+        .tool(.smart), .tool(.analysis), .tool(.apps), .tool(.installers),
+        .tool(.developer), .status, .history, .settings,
+    ]
     var label: String {
         switch self {
-        case .overview: "存储概览"
+        case .status: "运行状态"
         case .tool(let tool): tool.rawValue
         case .history: "清理记录"
         case .settings: "设置"
@@ -17,7 +20,7 @@ enum Page: Hashable {
 
     var symbol: String {
         switch self {
-        case .overview: "square.grid.2x2"
+        case .status: "waveform.path.ecg"
         case .history: "clock.arrow.circlepath"
         case .settings: "gearshape"
         case .tool(.smart): "sparkles"
@@ -99,10 +102,32 @@ final class Job {
     var expanded: Set<String> = []
     var scope = Scope.all
     var duration = 0.0
+    var showDetails = false
+    var hasDetails: Bool { report != nil || task != nil || issue != nil || root != nil }
+    var detailsVisible: Bool { showDetails && hasDetails }
     var query = ""
     var filter: IsleCore.Category?
     var alphabetical = false
-    var largeFiles = false
+    enum AnalysisView { case map, list, large }
+    var analysisView = AnalysisView.map
+    var largeFiles: Bool { analysisView == .large }
+    var changes: [String: Int64] = [:]
+    var changeTotal: Int64?
+    var growthOnly = false
+    var scannedAt: Date?
+    var comparable: Bool { tool == .analysis || tool == .apps || tool == .smart }
+
+    func compare(_ current: Report, with prior: Report?) {
+        changes.removeAll()
+        changeTotal = nil
+        guard comparable, let prior, prior.skipped == 0, current.skipped == 0 else { return }
+        let old = Dictionary(prior.entries.map { ($0.id, $0.bytes) }, uniquingKeysWith: max)
+        for entry in current.entries {
+            let delta = entry.bytes - (old[entry.id] ?? 0)
+            if delta != 0 { changes[entry.id] = delta }
+        }
+        changeTotal = current.entries.reduce(Int64(0)) { $0 + $1.bytes } - old.values.reduce(0, +)
+    }
     var minMB = 100
 
     init(_ tool: Tool) { self.tool = tool }
@@ -111,6 +136,7 @@ final class Job {
         guard let report else { return [] }
         let large = largeFiles && tool == .analysis
         var rows = large ? report.large.filter { $0.bytes >= Int64(minMB) * 1_000_000 } : report.entries
+        if !large && growthOnly { rows = rows.filter { changes[$0.id, default: 0] > 0 } }
         switch scope {
         case .all: break
         case .available: rows = rows.filter { $0.canSelect && !$0.individualOnly }
@@ -124,7 +150,7 @@ final class Job {
                 $0.name.localizedCaseInsensitiveContains(query) || $0.id.localizedCaseInsensitiveContains(query)
             }
         }
-        if alphabetical {
+        if alphabetical && !(tool == .analysis && analysisView == .map) {
             rows.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         } else if tool != .analysis {
             rows = rows.filter(\.canSelect) + rows.filter { !$0.canSelect }
@@ -139,6 +165,7 @@ final class Job {
 
     func show(_ scope: Scope) {
         self.scope = self.scope == scope ? .all : scope
+        growthOnly = false
         query = ""
         filter = nil
     }
@@ -170,8 +197,17 @@ struct Plan: Identifiable {
 
 @Observable @MainActor
 final class Model {
-    var page: Page = .overview
+    var page: Page = .tool(.smart)
+    private let scenes = Dictionary(
+        uniqueKeysWithValues: Page.navigation.map { ($0, Voyage(initialPan: $0 == .tool(.smart) ? 0.87 : 0.5)) })
+    var scene: Voyage { scenes[page]! }
+    var pearlCount: Int { scenes.values.filter(\.foundPearl).count }
+    var statusPaused = false
     var jobs = Dictionary(uniqueKeysWithValues: Tool.allCases.map { ($0, Job($0)) })
+    var currentJob: Job? {
+        guard case .tool(let tool) = page else { return nil }
+        return jobs[tool]
+    }
     var volume = Volume()
     var confirmation: Plan?
     var movedCount = 0
@@ -228,16 +264,30 @@ final class Model {
 
     func go(_ page: Page) {
         guard !moving, confirmation == nil else { return }
-        self.page = page
-        if case .tool(let tool) = page, let job = jobs[tool],
-            job.report == nil, job.task == nil, job.issue == nil, [.smart, .apps, .developer].contains(tool)
-        {
-            scan(job)
+        if page == self.page {
+            if page == .status {
+                scene.hidden.toggle()
+            } else if let job = currentJob {
+                if scene.hidden {
+                    scene.hidden = false
+                } else if job.hasDetails {
+                    job.showDetails.toggle()
+                }
+            }
+            return
         }
-        if page == .overview { volume = Volume() }
+        self.page = page
+        if page == .tool(.smart) || page == .status { volume = Volume() }
     }
 
     func choose(_ job: Job) {
+        // A click can be delivered while this single-window app is not key.
+        let host = NSApp.mainWindow ?? NSApp.windows.first { $0.isVisible && $0.canBecomeMain }
+        guard let window = host ?? NSApp.keyWindow,
+            window.attachedSheet == nil, !moving, confirmation == nil
+        else { return }
+        if !NSApp.isActive { NSApp.activate() }
+        window.makeKeyAndOrderFront(nil)
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
@@ -246,7 +296,16 @@ final class Model {
         panel.resolvesAliases = true
         panel.directoryURL = job.root ?? FileManager.default.homeDirectoryForCurrentUser
         panel.prompt = "扫描此文件夹"
-        if panel.runModal() == .OK, let url = panel.url { scan(job, root: url) }
+        panel.beginSheetModal(for: window) { [weak self] response in
+            self?.finishChoosing(job, url: response == .OK ? panel.url : nil)
+        }
+    }
+
+    func finishChoosing(_ job: Job, url: URL?) {
+        guard let url, jobs[job.tool] === job, page == .tool(job.tool),
+            !moving, confirmation == nil, job.task == nil
+        else { return }
+        scan(job, root: url)
     }
 
     func scan(_ job: Job, root: URL? = nil, keepTrail: Bool = false) {
@@ -256,8 +315,12 @@ final class Model {
         job.stop()
         let id = job.token
         job.root = root
+        if job.tool != .smart { job.showDetails = true }
         if !keepTrail { job.trail = [] }
-        job.largeFiles = false
+        if job.largeFiles && prior == nil { job.analysisView = .map }
+        job.growthOnly = false
+        job.changes = [:]
+        job.changeTotal = nil
         job.selection = []
         job.show(.all)
         job.issue = nil
@@ -281,6 +344,8 @@ final class Model {
                     work.cancel()
                 }
                 guard job.token == id else { return }
+                job.compare(report, with: prior)
+                job.scannedAt = .now
                 job.report = report
                 job.duration = Double(DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1e9
                 if let prior {
@@ -316,8 +381,19 @@ final class Model {
     }
 
     func startSmart() {
-        page = .tool(.smart)
+        guard !moving, confirmation == nil else { return }
+        guard page == .tool(.smart) else { return }
         if let job = jobs[.smart], job.task == nil { scan(job) }
+    }
+
+    func explore(_ item: Entry, in job: Job) {
+        guard job.tool == .analysis, job.task == nil else { return }
+        guard item.category == .folder else {
+            NSWorkspace.shared.activateFileViewerSelecting([item.url])
+            return
+        }
+        if let root = job.root { job.trail.append(root) }
+        scan(job, root: item.url, keepTrail: true)
     }
 
     func perform(_ plan: Plan) {
@@ -333,7 +409,11 @@ final class Model {
                     await Model.runningIDs()
                 },
                 progress: { index in
-                    Task { @MainActor in self.movedCount = index }
+                    if index.isMultiple(of: 16) || index == plan.entries.count || plan.entries.count < 100 {
+                        Task { @MainActor in
+                            if self.confirmation?.id == plan.id { self.movedCount = max(index, self.movedCount) }
+                        }
+                    }
                 })
             history.insert(result, at: 0)
             history = Array(history.prefix(30))

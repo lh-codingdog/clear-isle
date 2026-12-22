@@ -128,7 +128,7 @@ struct Blank: View {
             ?? URL(filePath: FileManager.default.currentDirectoryPath).appending(path: "Assets/" + name + ".png")
         return NSImage(contentsOf: url) ?? NSImage(size: NSSize(width: 1, height: 1))
     }
-    static let island = image("Island")
-    static let night = image("Night")
+    static let reef = image("Reef")
+    static let envelope = image("Envelope")
     static let icon = image("AppIcon")
 }

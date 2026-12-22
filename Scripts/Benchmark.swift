@@ -59,6 +59,21 @@ import Foundation
                 result = try await scanner.scan(req)
                 if n > 0 { times.append(Double(DispatchTime.now().uptimeNanoseconds - t.uptimeNanoseconds) / 1e6) }
             }
+            if !live && (tool == .smart || tool == .installers) {
+                let files = result.entries.filter {
+                    $0.canSelect && ($0.category == .installer || $0.category == .logs)
+                }
+                var checks = [Double]()
+                for n in 0...7 {
+                    let t = DispatchTime.now()
+                    let receipt = await scanner.execute(files, request: req, running: { [] }, trash: { _ in nil })
+                    precondition(receipt.moved == files.count && !files.isEmpty)
+                    if n > 0 {
+                        checks.append(Double(DispatchTime.now().uptimeNanoseconds - t.uptimeNanoseconds) / 1e6)
+                    }
+                }
+                print(tool.rawValue, "file recheck only", files.count, String(format: "%.2f ms", checks.sorted()[3]))
+            }
             let counts = Dictionary(grouping: result.entries, by: { $0.category.rawValue }).mapValues { $0.count }
             print(
                 tool.rawValue, "median", String(format: "%.2f ms", times.sorted()[3]), "rows", result.entries.count,
